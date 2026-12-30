@@ -1044,7 +1044,7 @@ class ZulipAdapter(BasePlatformAdapter):
             if not invoked:
                 return
 
-        attachments = await self._materialize_message_attachments(message, content)
+        attachments = await self._materialize_message_attachments(message)
         if attachments["summaries"]:
             content = "\n".join([content, *attachments["summaries"]]).strip()
 
@@ -1447,7 +1447,6 @@ class ZulipAdapter(BasePlatformAdapter):
     async def _materialize_message_attachments(
         self,
         message: dict[str, Any],
-        content: str,
     ) -> dict[str, list[str]]:
         media_urls: list[str] = []
         media_types: list[str] = []
@@ -1456,6 +1455,8 @@ class ZulipAdapter(BasePlatformAdapter):
             return {"media_urls": media_urls, "media_types": media_types, "summaries": summaries}
 
         message_id = _clean_text(message.get("id")) or "unknown"
+        # Mention normalization strips HTML anchors, so read uploads from the original message.
+        content = _clean_text(message.get("content"))
         for attachment in self._zulip_upload_links(content)[: self.attachment_max_count]:
             filename = self._safe_attachment_filename(attachment)
             ext = Path(filename).suffix.lower()

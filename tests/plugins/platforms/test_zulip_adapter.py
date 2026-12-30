@@ -1922,3 +1922,28 @@ async def test_direct_mention_preserves_fenced_html(adapter_module, content_type
         message.update(sender_id=456, sender_email="peer@example.com")
     await adapter._handle_zulip_message_event(_message_event(message))
     assert adapter.events[0].content == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_peer", [False, True])
+async def test_rendered_direct_mention_preserves_upload(adapter_module, monkeypatch, tmp_path, is_peer):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [456], "require_direct_mention": not is_peer,
+    })
+    adapter._client = FakeAsyncClient(get_responses=[FakeResponse(content=b"pdf bytes")])
+    message = _base_message(
+        content_type="text/html",
+        content=(
+            '<p><span class="user-mention" data-user-id="99">@Hermes Bot</span> '
+            '<a href="/user_uploads/1/ab/sample.pdf">sample.pdf</a></p>'
+        ),
+    )
+    if is_peer:
+        message.update(sender_id=456, sender_email="peer@example.com", sender_is_bot=True)
+
+    await adapter._handle_zulip_message_event(_message_event(message))
+
+    event = adapter.events[0]
+    assert event.content.startswith("sample.pdf\n[Attachment: sample.pdf]")
+    assert Path(event.media_urls[0]).read_bytes() == b"pdf bytes"
