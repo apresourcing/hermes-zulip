@@ -12,6 +12,7 @@ import mimetypes
 import os
 import re
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -113,6 +114,92 @@ USER_UPLOAD_LINK_RE = re.compile(
     r"(?P<href>(?:https?://[^\s)'\"]+)?/user_uploads/[^\s)'\"]+)",
     re.IGNORECASE,
 )
+
+
+RAW_USER_MENTION_RE = re.compile(r"(?<!\\)@\*\*(?P<name>[^*|\n]+)(?:\|(?P<id>[0-9]+))?\*\*")
+
+
+class _MentionHTMLParser(HTMLParser):
+    """Read real rendered user mentions, excluding quoted/code content."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack: list[tuple[str, bool]] = []
+        self.user_ids: set[str] = set()
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = set((attrs.get("class") or "").split())
+        blocked = (
+            any(blocked for _, blocked in self.stack)
+            or tag in {"blockquote", "pre", "code", "script", "style"}
+            or bool(classes & {"quote", "codehilite"})
+        )
+        user_id = attrs.get("data-user-id")
+        if not blocked and "user-mention" in classes and user_id:
+            self.user_ids.add(user_id)
+        if tag not in {"br", "hr", "img", "input", "meta", "link", "wbr"}:
+            self.stack.append((tag, blocked))
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] == tag:
+                del self.stack[index:]
+                break
+
+
+class _RenderedTextParser(HTMLParser):
+    """Keep web destinations alongside their visible labels during normalization."""
+
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+        self.href = ""
+        self.label_start = 0
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.href = (dict(attrs).get("href") or "").strip()
+            self.label_start = len(self.parts)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.href.lower().startswith(("https://", "http://")):
+            label = "".join(self.parts[self.label_start:]).strip()
+            if label != self.href:
+                self.parts.append(f" ({self.href})" if label else self.href)
+            self.href = ""
+
+
+def _unquoted_markdown(content: str) -> str:
+    """Conservatively exclude Zulip quote/code fences, blockquotes and inline code."""
+    lines = []
+    fence = None
+    for line in content.splitlines():
+        stripped = line.lstrip()
+        marker = re.match(r"(`{3,}|~{3,})", stripped)
+        if marker:
+            run = marker.group(0)
+            if fence is None:
+                fence = run
+            elif run[0] == fence[0] and len(run) >= len(fence) and not stripped[len(run):].strip():
+                fence = None
+            continue
+        if fence or stripped.startswith(">") or line.startswith(("    ", "\t")):
+            continue
+        lines.append(line)
+    return re.sub(r"(`+).*?\1", "", "\n".join(lines), flags=re.DOTALL)
+
+
+def _mention_content(content: str, content_type: str | None) -> tuple[str, bool]:
+    """Return visible mention candidates and whether they are rendered HTML."""
+    if content_type == "text/html":
+        return content, True
+    visible = _unquoted_markdown(content)
+    rendered = not content_type and bool(re.search(r"</?(?:p|span|blockquote|pre|code)\b", visible))
+    return visible, rendered
 
 
 def _zulip_platform() -> Any:
@@ -473,6 +560,14 @@ class ZulipAdapter(BasePlatformAdapter):
         self.api_base = f"{self.site_url}/api/v1" if self.site_url else ""
         self.allowed_emails = _read_allowed_emails(config)
         self.allowed_user_ids = _read_allowed_user_ids(config)
+        self.peer_user_ids = {
+            str(int(value))
+            for value in _split_values(_read_setting(config, "ZULIP_PEER_USER_IDS", "peer_user_ids"))
+            if re.fullmatch(r"[0-9]+", value) and int(value) > 0
+        }
+        self.require_direct_mention = _parse_bool(
+            _read_setting(config, "ZULIP_REQUIRE_DIRECT_MENTION", "require_direct_mention")
+        )
         self.respond_to_all_authorized_stream_messages = (
             _read_respond_to_all_authorized_stream_messages(config)
         )
@@ -924,7 +1019,8 @@ class ZulipAdapter(BasePlatformAdapter):
             return
         if self._is_self_message(message):
             return
-        if self._is_bot_message(message):
+        is_peer = _clean_text(message.get("sender_id")) in self.peer_user_ids
+        if self._is_bot_message(message) and not is_peer:
             logger.info(
                 "Ignoring Zulip bot message id=%s sender_id=%s",
                 message.get("id"),
@@ -938,7 +1034,16 @@ class ZulipAdapter(BasePlatformAdapter):
         if not is_dm and not is_stream:
             return
 
-        if not self._is_authorized(message):
+        content = _clean_text(message.get("content"))
+        strict_mention = is_peer or self.require_direct_mention
+        # Apply the routing gate before even an authorization-denial response.
+        # Otherwise an unmentioned DM can still make a strict-mode agent speak.
+        if strict_mention and not self._has_direct_mention(
+            message, str(message.get("content") or "")
+        ):
+            return
+
+        if not is_peer and not self._is_authorized(message):
             if is_dm:
                 chat_id = self._dm_chat_id(message)
                 logger.info(
@@ -955,13 +1060,16 @@ class ZulipAdapter(BasePlatformAdapter):
                 )
             return
 
-        content = _clean_text(message.get("content"))
-        if is_stream:
+        if strict_mention:
+            content = self._strip_direct_mentions(content, message.get("content_type"))
+            if is_peer and content.lstrip().startswith("/"):
+                return
+        elif is_stream:
             invoked, content = self._stream_invocation(event, message, content)
             if not invoked:
                 return
 
-        attachments = await self._materialize_message_attachments(message, content)
+        attachments = await self._materialize_message_attachments(message)
         if attachments["summaries"]:
             content = "\n".join([content, *attachments["summaries"]]).strip()
 
@@ -1027,6 +1135,8 @@ class ZulipAdapter(BasePlatformAdapter):
         user_id = event.get("user_id") or user.get("user_id") or user.get("id")
         if user_id is None and not isinstance(raw_user, dict):
             user_id = raw_user
+        if user_id is not None and str(user_id) in self.peer_user_ids:
+            return False
         return (
             bool(email and email in self.allowed_emails)
             or bool(user_id is not None and str(user_id) in self.allowed_user_ids)
@@ -1197,6 +1307,20 @@ class ZulipAdapter(BasePlatformAdapter):
         message: dict[str, Any],
         content: str,
     ) -> tuple[bool, str]:
+        # Catch-all routing must yield to explicitly addressed users, even in
+        # replies to us. A real mention of us as well keeps us in the conversation.
+        raw_content = str(message.get("content") or "")
+        if (
+            self.respond_to_all_authorized_stream_messages
+            and not self._has_direct_mention(message, raw_content)
+            and self._has_other_user_mention(message, raw_content)
+        ):
+            logger.info(
+                "Ignoring Zulip stream message id=%s addressed to another user",
+                message.get("id"),
+            )
+            return False, content
+
         if self._is_direct_reply_to_bot(event, message):
             return True, content
 
@@ -1224,6 +1348,67 @@ class ZulipAdapter(BasePlatformAdapter):
             message.get("id"),
         )
         return False, content
+
+    def _matches_direct_mention(self, match: re.Match) -> bool:
+        name = match.group("name")
+        if _normalize_name(name) in {"all", "everyone", "channel", "stream", "topic"}:
+            return False
+        user_id = match.group("id")
+        # An explicit ID is authoritative, even when the display name matches.
+        if user_id is not None:
+            return bool(self.bot_user_id and user_id == self.bot_user_id)
+        return self._is_known_bot_name(name)
+
+    def _has_direct_mention(self, message: dict[str, Any], content: str) -> bool:
+        # Queue registration requests apply_markdown=false. Still support rendered
+        # events, without trusting flags (or reply metadata) as mention evidence.
+        visible, rendered = _mention_content(content, message.get("content_type"))
+        if rendered:
+            parser = _MentionHTMLParser()
+            parser.feed(visible)
+            return bool(self.bot_user_id and self.bot_user_id in parser.user_ids)
+        return any(
+            self._matches_direct_mention(match)
+            for match in RAW_USER_MENTION_RE.finditer(visible)
+        )
+
+    def _has_other_user_mention(self, message: dict[str, Any], content: str) -> bool:
+        """Find actual non-self user mentions anywhere, excluding quotes/code."""
+        visible, rendered = _mention_content(content, message.get("content_type"))
+        if rendered:
+            parser = _MentionHTMLParser()
+            parser.feed(visible)
+            return any(
+                user_id.isdigit() and user_id != str(self.bot_user_id)
+                for user_id in parser.user_ids
+            )
+        for match in RAW_USER_MENTION_RE.finditer(visible):
+            if _normalize_name(match.group("name")) in {"all", "everyone", "channel", "stream", "topic"}:
+                continue
+            if not self._matches_direct_mention(match):
+                return True
+        return False
+
+    def _strip_direct_mentions(self, content: str, content_type: str | None = None) -> str:
+        # Strict-mode rendered events are normalized to text before command
+        # detection, so HTML wrappers cannot conceal a peer slash command.
+        _, rendered = _mention_content(content, content_type)
+        if rendered:
+            def strip_span(match):
+                parser = _MentionHTMLParser()
+                parser.feed(match.group(0))
+                return "" if self.bot_user_id in parser.user_ids else match.group(0)
+
+            content = re.sub(r"<span\b[^>]*>.*?</span>", strip_span, content, flags=re.DOTALL)
+            parser = _RenderedTextParser()
+            parser.feed(content)
+            parser.close()
+            content = "".join(parser.parts).strip().removeprefix(":").lstrip()
+        while True:
+            match = RAW_USER_MENTION_RE.match(content.lstrip())
+            if not match or not self._matches_direct_mention(match):
+                return content
+            content = content.lstrip()[match.end():].lstrip().removeprefix(":").lstrip()
 
     def _has_bot_mention(self, message: dict[str, Any], content: str) -> bool:
         match = LEADING_ZULIP_MENTION_RE.match(content)
@@ -1290,7 +1475,6 @@ class ZulipAdapter(BasePlatformAdapter):
     async def _materialize_message_attachments(
         self,
         message: dict[str, Any],
-        content: str,
     ) -> dict[str, list[str]]:
         media_urls: list[str] = []
         media_types: list[str] = []
@@ -1299,6 +1483,8 @@ class ZulipAdapter(BasePlatformAdapter):
             return {"media_urls": media_urls, "media_types": media_types, "summaries": summaries}
 
         message_id = _clean_text(message.get("id")) or "unknown"
+        # Mention normalization strips HTML anchors, so read uploads from the original message.
+        content = _clean_text(message.get("content"))
         for attachment in self._zulip_upload_links(content)[: self.attachment_max_count]:
             filename = self._safe_attachment_filename(attachment)
             ext = Path(filename).suffix.lower()

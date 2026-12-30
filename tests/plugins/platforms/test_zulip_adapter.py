@@ -1,8 +1,10 @@
-import importlib
 import asyncio
+import hashlib
+import importlib.util
 import sys
 import types
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +15,14 @@ ZULIP_ENV = {
     "ZULIP_API_KEY",
     "ZULIP_ALLOWED_EMAILS",
     "ZULIP_ALLOWED_USER_IDS",
+    "ZULIP_PEER_USER_IDS",
+    "ZULIP_REQUIRE_DIRECT_MENTION",
+    "ZULIP_RESPOND_TO_ALL_AUTHORIZED_STREAM_MESSAGES",
+    "ZULIP_BOT_FULL_NAME",
+    "ZULIP_BOT_NAME",
+    "ZULIP_DISPLAY_NAME",
+    "ZULIP_ATTACHMENT_PUBLIC_BASE_URL",
+    "ZULIP_ATTACHMENT_PUBLIC_DIR",
     "ZULIP_HOME_EMAIL",
     "ZULIP_HOME_USER_ID",
     "ZULIP_HOME_CHANNEL",
@@ -138,8 +148,17 @@ def fake_gateway_modules():
 
 @pytest.fixture
 def adapter_module(fake_gateway_modules):
-    sys.modules.pop("plugins.platforms.zulip.adapter", None)
-    return importlib.import_module("plugins.platforms.zulip.adapter")
+    adapter_path = (
+        Path(__file__).resolve().parents[3]
+        / "plugins"
+        / "platforms"
+        / "zulip"
+        / "adapter.py"
+    )
+    spec = importlib.util.spec_from_file_location("zulip_test_adapter", adapter_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.fixture(autouse=True)
@@ -932,6 +951,24 @@ async def test_dm_message_and_slash_command_are_accepted(adapter_module):
     assert [_event_source(event)["chat_id"] for event in adapter.events] == ["dm:123", "dm:123"]
 
 
+def test_publish_multiple_images_to_writable_mirror(adapter_module, monkeypatch, tmp_path):
+    public_dir = tmp_path / "public"
+    base_url = "https://files.example.com"
+    monkeypatch.setenv("ZULIP_ATTACHMENT_PUBLIC_DIR", str(public_dir))
+    monkeypatch.setenv("ZULIP_ATTACHMENT_PUBLIC_BASE_URL", base_url)
+    adapter = _make_adapter(adapter_module)
+    source = tmp_path / "image.png"
+
+    for body in (b"first image", b"second image"):
+        source.write_bytes(body)
+        url = adapter._publish_attachment_for_external_fetch(
+            source, media_type="image/png", message_id="1001", filename=source.name
+        )
+        name = hashlib.sha256(body).hexdigest() + ".png"
+        assert url == f"{base_url}/_by_sha256/{name}"
+        assert (public_dir / "_by_sha256" / name).read_bytes() == body
+
+
 @pytest.mark.asyncio
 async def test_allowed_image_attachment_is_downloaded_to_cache_and_exposed_as_media(
     adapter_module,
@@ -1659,4 +1696,278 @@ def test_attachment_cache_dir_uses_profile_hermes_home(adapter_module, monkeypat
 
     assert cache_dir == (
         tmp_path / "profiles" / "marketing" / "gateway" / "incoming" / "zulip" / "123"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender_is_bot", [False, True])
+@pytest.mark.parametrize("message_type", ["stream", "private"])
+async def test_named_peer_requires_and_accepts_direct_mention(adapter_module, sender_is_bot, message_type):
+    adapter = _make_recording_adapter(adapter_module, extra={"peer_user_ids": [456]})
+    message = _base_message(type=message_type, sender_id=456, sender_email="peer@example.com", sender_is_bot=sender_is_bot)
+    await adapter._handle_zulip_message_event(_message_event(message))
+    assert adapter.events == []
+    message["content"] = "hello @**Hermes Bot|99** please help"
+    await adapter._handle_zulip_message_event(_message_event(message))
+    assert len(adapter.events) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender_is_bot", [False, True])
+@pytest.mark.parametrize("message_type", ["stream", "private"])
+@pytest.mark.parametrize("content", [
+    "please @**Hermes Bot** help",
+    "@**Other Bot** please @**Hermes Bot|99** help",
+    "please @**Renamed Identity|99** help",
+    '<p>please <span data-user-id="99" class="user-mention">@Hermes Bot</span> help</p>',
+])
+async def test_peer_direct_mention_formats(adapter_module, sender_is_bot, message_type, content):
+    adapter = _make_recording_adapter(adapter_module, extra={"peer_user_ids": [456]})
+    await adapter._handle_zulip_message_event(_message_event(_base_message(
+        type=message_type, sender_id=456, sender_email="peer@example.com",
+        sender_is_bot=sender_is_bot, content=content,
+    )))
+    assert len(adapter.events) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender_is_bot", [False, True])
+@pytest.mark.parametrize("message_type", ["stream", "private"])
+@pytest.mark.parametrize("content", [
+    "no mention", "@**all** help", "@**channel** help", "@**topic** help",
+    "@**Hermes Bot|88** help", "@**Other Bot** help", r"\@**Hermes Bot** help",
+    "> @**Hermes Bot** help", "```quote\n@**Hermes Bot**\n```",
+    "~~~python\n@**Hermes Bot|99**\n~~~", "`@**Hermes Bot**` help",
+    "    @**Hermes Bot** help",
+    '```html\n<span class="user-mention" data-user-id="99">@Hermes Bot</span>\n```',
+    '`<span class="user-mention" data-user-id="99">@Hermes Bot</span>`',
+    '> <span class="user-mention" data-user-id="99">@Hermes Bot</span>',
+    '<span class="user-mention" data-user-id="88">@Hermes Bot</span>',
+    '<span class="user-mention" data-user-id="all">@all</span>',
+    '<span data-user-id="99">@Hermes Bot</span>',
+    '<blockquote><span class="user-mention" data-user-id="99">@Hermes Bot</span></blockquote>',
+    '<pre><code><span class="user-mention" data-user-id="99">@Hermes Bot</span></code></pre>',
+])
+async def test_peer_non_direct_invocations_are_silent(
+    adapter_module, sender_is_bot, message_type, content,
+):
+    # Even peers overlapping the human allowlist must use strict invocation.
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [123], "respond_to_all_authorized_stream_messages": True,
+    })
+    async def no_send(*args, **kwargs):
+        pytest.fail("Rejected peer input must not send a denial")
+    adapter.send = no_send
+    await adapter._handle_zulip_message_event(_message_event(_base_message(
+        type=message_type, sender_is_bot=sender_is_bot, content=content,
+        flags=["mentioned", "wildcard_mentioned"], reply_to_sender_id=99,
+    )))
+    assert adapter.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_type", ["stream", "private"])
+@pytest.mark.parametrize("sender_is_bot", [False, True])
+@pytest.mark.parametrize("content", [
+    "@**Hermes Bot** /approve", "@**Hermes Bot|99**: /status",
+    "@**Hermes Bot** @**Hermes Bot|99** /reset",
+    "/restart @**Hermes Bot**",
+    '<p><span class="user-mention" data-user-id="99">@Hermes Bot</span> /deny</p>',
+    '<p><span class="user-mention" data-user-id="99">@Hermes Bot</span>: /deny</p>',
+])
+async def test_peers_cannot_execute_commands(adapter_module, message_type, sender_is_bot, content):
+    adapter = _make_recording_adapter(adapter_module, extra={"peer_user_ids": [123]})
+    await adapter._handle_zulip_message_event(_message_event(_base_message(
+        type=message_type, sender_is_bot=sender_is_bot, content=content,
+    )))
+    assert adapter.events == []
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_keeps_html_in_raw_markdown(adapter_module):
+    adapter = _make_recording_adapter(adapter_module, extra={"require_direct_mention": True})
+    example = "```html\n<p>Hello <strong>world</strong></p>\n```"
+
+    await adapter._handle_zulip_message_event(_message_event(_stream_message(
+        content=f"@**Hermes Bot|99** review this\n{example}",
+        content_type="text/x-markdown",
+    )))
+
+    assert len(adapter.events) == 1
+    event = adapter.events[0]
+    assert event.content == f"review this\n{example}"
+
+
+@pytest.mark.asyncio
+async def test_strict_unauthorized_unmentioned_dm_is_silent(adapter_module):
+    adapter = _make_recording_adapter(adapter_module, extra={"require_direct_mention": True})
+
+    async def no_send(*args, **kwargs):
+        pytest.fail("An unmentioned DM must not trigger even an authorization denial")
+
+    adapter.send = no_send
+    await adapter._handle_zulip_message_event(_message_event(_base_message(
+        type="private", sender_id=666, sender_email="unknown@example.com", content="hello",
+    )))
+    assert adapter.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_type", ["stream", "private"])
+async def test_strict_humans_require_direct_mention_even_in_all_stream_mode(adapter_module, message_type):
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "require_direct_mention": True, "respond_to_all_authorized_stream_messages": True,
+    })
+    for content in ["hello", "@**all** hello", "@**Hermes Bot|88** hello"]:
+        await adapter._handle_zulip_message_event(_message_event(_base_message(
+            type=message_type, content=content, flags=["mentioned"], reply_to_sender_id=99,
+        )))
+    assert adapter.events == []
+    await adapter._handle_zulip_message_event(_message_event(_base_message(
+        type=message_type, content="@**Hermes Bot|99** /status",
+    )))
+    assert [event.content for event in adapter.events] == ["/status"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_flag", ["sender_is_bot", "is_bot"])
+async def test_unlisted_bots_are_silent_even_if_email_authorized(adapter_module, bot_flag):
+    adapter = _make_recording_adapter(adapter_module, extra={"peer_user_ids": [456]})
+    async def no_send(*args, **kwargs):
+        pytest.fail("Unlisted bots must not receive denial replies")
+    adapter.send = no_send
+    for sender_email in ["alice@example.com", "peer@example.com", "unknown@example.com"]:
+        await adapter._handle_zulip_message_event(_message_event(_base_message(
+            sender_email=sender_email, content="@**Hermes Bot** hello", **{bot_flag: True},
+        )))
+    assert adapter.events == []
+
+
+@pytest.mark.asyncio
+async def test_peer_self_message_is_always_ignored(adapter_module):
+    adapter = _make_recording_adapter(adapter_module, extra={"peer_user_ids": [99]})
+    await adapter._handle_zulip_message_event(_message_event(_base_message(
+        sender_id=99, sender_email="other@example.com", content="@**Hermes Bot** hello",
+    )))
+    assert adapter.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [
+    {"user_id": 123}, {"user": {"id": 123, "email": "alice@example.com"}}, {"user": 123},
+])
+async def test_peer_reactions_never_resolve_approvals(adapter_module, monkeypatch, identity):
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [123], "allowed_user_ids": [123],
+    })
+    approval = types.ModuleType("tools.approval")
+    def no_approval(*args, **kwargs):
+        pytest.fail("Peer must not resolve approvals, even if also human-allowlisted")
+    monkeypatch.setattr(approval, "resolve_gateway_approval", no_approval, raising=False)
+    monkeypatch.setitem(sys.modules, "tools.approval", approval)
+    adapter._approval_reactions["987"] = {"session_key": "pending"}
+    await adapter._handle_zulip_reaction_event({
+        "type": "reaction", "op": "add", "message_id": 987,
+        "emoji_name": "thumbs_up", **identity,
+    })
+    assert "987" in adapter._approval_reactions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type, content, accepted", [
+    ("text/x-markdown", "hello @**Hermes Bot|99**", True),
+    ("text/html", '<p><span class="user-mention" data-user-id="99">@Hermes Bot</span> help</p>', True),
+    ("text/x-markdown", '<span class="user-mention" data-user-id="99">@Hermes Bot</span>', False),
+    ("text/html", '<p>@**Hermes Bot** help</p>', False),
+])
+async def test_peer_mentions_respect_event_content_type(adapter_module, content_type, content, accepted):
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [456], "allowed_emails": [],
+    })
+    await adapter._handle_zulip_message_event(_message_event(_base_message(
+        sender_id=456, sender_email="peer@example.com", content=content, content_type=content_type,
+    )))
+    assert bool(adapter.events) is accepted
+
+
+def test_peer_and_strict_settings_defaults_extra_and_env(adapter_module, monkeypatch):
+    adapter = _make_recording_adapter(adapter_module)
+    assert adapter.peer_user_ids == set()
+    assert adapter.require_direct_mention is False
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [456, "789", "alice@example.com", "-1", "0"],
+        "require_direct_mention": True,
+    })
+    assert adapter.peer_user_ids == {"456", "789"}
+    assert adapter.require_direct_mention is True
+    monkeypatch.setenv("ZULIP_PEER_USER_IDS", " 321,654 ")
+    monkeypatch.setenv("ZULIP_REQUIRE_DIRECT_MENTION", "false")
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [456], "require_direct_mention": True,
+    })
+    assert adapter.peer_user_ids == {"321", "654"}
+    assert adapter.require_direct_mention is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["text/x-markdown", None])
+@pytest.mark.parametrize("is_peer", [False, True])
+async def test_direct_mention_preserves_fenced_html(adapter_module, content_type, is_peer):
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [456], "require_direct_mention": not is_peer,
+    })
+    body = "Review this\n```html\n<p>Hello <strong>world</strong></p>\n```"
+    message = _base_message(content=f"@**Hermes Bot|99** {body}", content_type=content_type)
+    if is_peer:
+        message.update(sender_id=456, sender_email="peer@example.com")
+    await adapter._handle_zulip_message_event(_message_event(message))
+    assert adapter.events[0].content == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_peer", [False, True])
+async def test_rendered_direct_mention_preserves_upload(adapter_module, monkeypatch, tmp_path, is_peer):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [456], "require_direct_mention": not is_peer,
+    })
+    adapter._client = FakeAsyncClient(get_responses=[FakeResponse(content=b"pdf bytes")])
+    message = _base_message(
+        content_type="text/html",
+        content=(
+            '<p><span class="user-mention" data-user-id="99">@Hermes Bot</span> '
+            '<a href="/user_uploads/1/ab/sample.pdf">sample.pdf</a></p>'
+        ),
+    )
+    if is_peer:
+        message.update(sender_id=456, sender_email="peer@example.com", sender_is_bot=True)
+
+    await adapter._handle_zulip_message_event(_message_event(message))
+
+    event = adapter.events[0]
+    assert event.content.startswith("sample.pdf\n[Attachment: sample.pdf]")
+    assert Path(event.media_urls[0]).read_bytes() == b"pdf bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_peer", [False, True])
+async def test_rendered_direct_mention_preserves_external_links(adapter_module, is_peer):
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [456], "require_direct_mention": not is_peer,
+    })
+    message = _base_message(
+        content_type="text/html",
+        content=(
+            '<p><span class="user-mention" data-user-id="99">@Hermes Bot</span> '
+            'summarize <a href="https://example.com/report?a=1&amp;b=2">this <b>report</b></a> '
+            'and <a href="https://example.com/news">https://example.com/news</a></p>'
+        ),
+    )
+    if is_peer:
+        message.update(sender_id=456, sender_email="peer@example.com", sender_is_bot=True)
+
+    await adapter._handle_zulip_message_event(_message_event(message))
+
+    assert adapter.events[0].content == (
+        "summarize this report (https://example.com/report?a=1&b=2) and https://example.com/news"
     )
