@@ -1284,10 +1284,11 @@ class ZulipAdapter(BasePlatformAdapter):
     ) -> tuple[bool, str]:
         # Catch-all routing must yield to explicitly addressed users, even in
         # replies to us. A real mention of us as well keeps us in the conversation.
+        raw_content = str(message.get("content") or "")
         if (
             self.respond_to_all_authorized_stream_messages
-            and not self._has_direct_mention(message, content)
-            and self._has_other_user_mention(message, content)
+            and not self._has_direct_mention(message, raw_content)
+            and self._has_other_user_mention(message, raw_content)
         ):
             logger.info(
                 "Ignoring Zulip stream message id=%s addressed to another user",

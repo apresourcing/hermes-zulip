@@ -13,6 +13,8 @@ from test_zulip_adapter import (
     ('ask @**Development|88** and @**Hermes Bot|99**', True),
     ('ask @**Hermes Bot|99** and @**Development|88**', True),
     ('ask `@**Development|88**` about code', True),
+    ('    print("@**Development|88**")\n\nExplain this.', True),
+    ('    print("@**Hermes Bot|99**")\n\n@**Development|88** explain this.', False),
     ('hello\n> @**Development|88** quoted', True),
     ('hello\n```\n@**Development|88**\n```', True),
     ('hello @**all**', True),
