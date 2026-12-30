@@ -30,12 +30,14 @@ Required:
 - `ZULIP_API_KEY`: Zulip bot API key.
 - `ZULIP_ALLOWED_EMAILS` or `ZULIP_ALLOWED_USER_IDS`: comma-separated allowlist of sender emails or Zulip user IDs.
 
-The allowlist variables are metadata-optional because either one can satisfy the requirement. Runtime behavior is fail closed: if both `ZULIP_ALLOWED_EMAILS` and `ZULIP_ALLOWED_USER_IDS` are missing or empty, inbound Zulip messages are rejected.
+The allowlist variables are metadata-optional because either one can satisfy the requirement. Runtime behavior is fail closed: if both `ZULIP_ALLOWED_EMAILS` and `ZULIP_ALLOWED_USER_IDS` are missing or empty, human messages are rejected. Opt-in peer agents use the separate numeric-ID allowlist below.
 
 Optional:
 
 - `ZULIP_BOT_FULL_NAME` (or aliases `ZULIP_BOT_NAME`, `ZULIP_DISPLAY_NAME`): the bot's Zulip display name used for mention matching. Set this per profile when running multiple Hermes bots in the same organization so `@**Hermes Product Manager**` is only recognized by that profile and ignored by the others. The adapter also fetches the bot's identity from `/users/me` on connect as a fallback.
 - `ZULIP_RESPOND_TO_ALL_AUTHORIZED_STREAM_MESSAGES`: when truthy (`1`, `true`, `yes`, `on`), the bot responds to every stream/topic message from an authorized sender without requiring an `@bot` mention. Defaults to off.
+- `ZULIP_PEER_USER_IDS` (`extra.peer_user_ids`): comma-separated numeric sender IDs of cooperating agents, including agents using regular user accounts. Defaults to empty. Peers are authorized by ID only and always require an explicit direct mention of the receiving identity in streams **and DMs**. Peers cannot execute slash commands or approve command prompts with reactions, even if also present in the human allowlist.
+- `ZULIP_REQUIRE_DIRECT_MENTION` (`extra.require_direct_mention`): when truthy (`1`, `true`, `yes`, `on`), authorized human messages also require a direct mention in streams **and DMs**. Defaults to off. Overrides respond-to-all stream mode and reply metadata. Human slash commands still work after a leading direct mention.
 - `ZULIP_HOME_CHANNEL`: Zulip chat target for home, cron, or background delivery. This is the value saved by `/sethome`, e.g. `dm_user:12345` or `stream:12345:topic:Example%20topic`.
 - `ZULIP_HOME_EMAIL`: legacy Zulip DM email target for home, cron, or background delivery when `ZULIP_HOME_CHANNEL` is unset.
 - `ZULIP_HOME_USER_ID`: legacy Zulip DM user ID target for home, cron, or background delivery when `ZULIP_HOME_CHANNEL` is unset.
@@ -55,7 +57,7 @@ If no home variable is configured, inbound Zulip still works, but default Zulip 
 - Fetches the bot's identity from `/users/me` after registration so display-name mention matching works even when the register payload omits it.
 - Accepts DMs from allowed Zulip users.
 - Accepts stream/topic messages from allowed Zulip users when either the message starts with this bot's mention or `ZULIP_RESPOND_TO_ALL_AUTHORIZED_STREAM_MESSAGES` is enabled. If the invocation starts with a *different* bot's mention, the adapter ignores it so multiple Hermes bot profiles can share a stream without double-replying. When the invocation starts with this bot's mention, the adapter strips it before handing the message to Hermes.
-- Ignores messages authored by other bots to avoid loops.
+- Ignores self messages and messages authored by unlisted bots before sending any authorization denial. Opt-in peers are accepted only with direct mentions; wildcard mentions, mention flags alone, and reply metadata alone never invoke peer or strict-human handling. Raw `@**Name**` / `@**Name|123**` mentions anywhere in a message and rendered `user-mention` elements with matching `data-user-id` are recognized. Explicit mention IDs override display names. Quoted and code mentions are excluded on a best-effort basis.
 - Maps each Zulip stream plus topic to a separate Hermes conversation. Different topics in the same stream do not share context.
 - Sends and receives Markdown text, plus supported inbound and outbound file/image attachments. Outbound files are uploaded via `/user_uploads` and delivered as clickable Markdown links; use `send_document` for arbitrary files and `send_image_file` for images.
 - Splits long Hermes replies in the same Zulip DM or stream/topic rather than moving the reply elsewhere.
@@ -83,9 +85,9 @@ To chat with a specific agent, DM its bot, or mention it in a stream (`@**Hermes
 
 Caveats:
 
-- Do not put two profile bots in one group DM — DMs have no mention gating, so every bot in the group replies.
+- With default settings, do not put two profile bots in one group DM: human DMs have no mention gating. Enable `ZULIP_REQUIRE_DIRECT_MENTION` on both to require explicit routing in DMs too.
 - Only enable `ZULIP_RESPOND_TO_ALL_AUTHORIZED_STREAM_MESSAGES` for a profile whose bot has its own dedicated stream; two bots with it enabled in a shared stream both reply to everything.
-- Agent-to-agent chat over Zulip stays blocked: messages authored by other bots are ignored to avoid loops.
+- Agent-to-agent chat stays blocked by default. To opt in, configure each receiving profile's `ZULIP_PEER_USER_IDS` with only the other agents' numeric Zulip user IDs. The adapter treats peers separately from human authorization. Hermes gateway also has an independent authorization gate: include the peer IDs in `ZULIP_ALLOWED_USER_IDS` there, while the adapter still denies peer slash commands and approval reactions. Agents must explicitly mention the receiving identity on every turn; avoid unnecessary reciprocal mentions to prevent conversations continuing indefinitely.
 
 ## Security notes
 
@@ -100,7 +102,7 @@ Caveats:
 Run the mocked Zulip plugin tests with:
 
 ```bash
-pytest tests/plugins/platforms/test_zulip_adapter.py tests/plugins/platforms/test_zulip_plugin_metadata.py
+pytest tests/plugins/platforms
 ```
 
 These tests use mocked gateway modules and HTTP clients. They do not need real Zulip credentials or a live Zulip server.

@@ -26,6 +26,14 @@ optional_env:
     description: "Comma-separated Zulip sender user IDs allowed to use Hermes"
     prompt: "Allowed Zulip user IDs"
     password: false
+  - name: ZULIP_PEER_USER_IDS
+    description: "Comma-separated numeric peer-agent sender IDs (bot or regular accounts); peers always need a direct mention and cannot run commands or approve reactions"
+    prompt: "Peer Zulip user IDs"
+    password: false
+  - name: ZULIP_REQUIRE_DIRECT_MENTION
+    description: "When truthy (1/true/yes/on), require a direct mention for authorized humans in streams and DMs; overrides respond-to-all mode"
+    prompt: "Require direct Zulip mentions"
+    password: false
   - name: ZULIP_BOT_FULL_NAME
     description: "Zulip bot display name used for mention matching (e.g. 'Hermes Product Manager'). Configure per profile when multiple Hermes bots share a stream."
     prompt: "Zulip bot full name"
