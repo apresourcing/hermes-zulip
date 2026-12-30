@@ -571,6 +571,9 @@ class ZulipAdapter(BasePlatformAdapter):
         self.respond_to_all_authorized_stream_messages = (
             _read_respond_to_all_authorized_stream_messages(config)
         )
+        self.isolate_bot_sessions = _parse_bool(
+            _read_setting(config, "ZULIP_ISOLATE_BOT_SESSIONS", "isolate_bot_sessions")
+        )
         self.home_email, self.home_user_id = _read_legacy_home_target(config)
         self.home_channel = _read_home_channel(config)
         self._max_message_chars_configured = (
@@ -1689,6 +1692,19 @@ class ZulipAdapter(BasePlatformAdapter):
             media_types=media_types,
         )
 
+    def _conversation_thread_id(self, topic: str | None) -> str | None:
+        """Scope internal identity to the receiving bot, not the human peer.
+
+        Both core routing keys and durable peer recovery include thread_id.
+        chat_id and outbound Zulip topics deliberately remain unchanged.
+        """
+        if not self.isolate_bot_sessions:
+            return topic
+        bot_id = _parse_positive_int(self.bot_user_id)
+        if bot_id is None:
+            raise ValueError("Bot session isolation requires a verified Zulip bot user ID")
+        return f"zulip-bot:{quote(self.site_url, safe='')}:{bot_id}:{quote(topic or '', safe='')}"
+
     def _build_source_payload(
         self,
         *,
@@ -1707,7 +1723,7 @@ class ZulipAdapter(BasePlatformAdapter):
             "user_id": user_id,
             "user_name": user_name,
             "user_id_alt": user_id_alt or None,
-            "thread_id": metadata.get("zulip_topic"),
+            "thread_id": self._conversation_thread_id(metadata.get("zulip_topic")),
             "message_id": metadata.get("zulip_message_id"),
         }
         local_builder = getattr(self, "build_source", None)

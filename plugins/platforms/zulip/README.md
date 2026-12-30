@@ -2,6 +2,28 @@
 
 This plugin lets Hermes receive and send Zulip messages through a Zulip bot account using the Zulip Events API. It is a Hermes platform plugin, not a built-in core platform.
 
+## Receiver-scoped conversation isolation
+
+For multiple bot accounts in a multiplexed gateway, enable this per bot profile:
+
+```yaml
+platforms:
+  zulip:
+    enabled: true
+    extra:
+      isolate_bot_sessions: true
+```
+
+`ZULIP_ISOLATE_BOT_SESSIONS=true` is the environment equivalent. The default is false, preserving existing session identities. With isolation enabled, the adapter encodes the receiving bot's verified Zulip user ID, realm URL and topic into the internal `thread_id` **before** handing the event to Hermes. This differentiates both routing keys and durable peer-recovery lookups for streams and DMs, without changing `chat_id`, the destination channel, DM recipients, or the actual Zulip topic. The adapter fails closed if its own user ID has not been verified.
+
+Enabling the option starts a separate conversation namespace; old transcripts and routing entries are not deleted or rewritten. Replacing a bot account also creates a new identity. Do not turn isolation off after adoption unless intentionally returning to the old namespace. Keep it off for an existing primary account when preserving that account's current history is desired, and turn it on for each separate secondary bot. This contains the observed cross-profile fallback problem for Zulip ingress; it does not change core recovery behavior for other transports or existing API sessions.
+
+The optional regression suite runs against an installed, unchanged Hermes checkout using temporary databases and no network requests:
+
+```bash
+HERMES_CORE_SOURCE=/path/to/hermes-agent python -m pytest -q tests/integration
+```
+
 ## Installation
 
 For runtime-local deployment, install the plugin under:
