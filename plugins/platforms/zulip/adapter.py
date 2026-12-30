@@ -1600,6 +1600,16 @@ class ZulipAdapter(BasePlatformAdapter):
             public_path = public_dir / public_name
             if not public_path.exists():
                 public_path.write_bytes(body)
+            # A root-run gateway otherwise leaves root-owned files that a
+            # separate static-share service cannot read. Inherit the configured
+            # share's identity, not a host-specific account name. Apply modes
+            # after writing so repeated uploads still work in the 0550 directory.
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                share = self.attachment_public_dir.stat()
+                os.chown(public_dir, share.st_uid, share.st_gid)
+                os.chmod(public_dir, 0o550)
+                os.chown(public_path, share.st_uid, share.st_gid)
+                os.chmod(public_path, 0o440)
             return (
                 f"{self.attachment_public_base_url}/"
                 f"_by_sha256/{quote(public_name)}"

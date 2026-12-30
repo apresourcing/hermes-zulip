@@ -95,6 +95,7 @@ Caveats:
 - Logs use short error messages and avoid logging API keys or full message bodies on authorization failures.
 - Attachment downloads are limited to same-site Zulip `/user_uploads/` URLs, sanitized filenames, configured size caps, count caps, and extension allowlists.
 - The optional public attachment mirror only exposes image files, uses SHA-256 content-addressed filenames, and only activates when both `ZULIP_ATTACHMENT_PUBLIC_BASE_URL` and `ZULIP_ATTACHMENT_PUBLIC_DIR` are set.
+- When the gateway runs as POSIX root, mirrored directories and files inherit the configured public directory's owner and group, with `0550` directory and `0440` file modes. Set that directory's ownership to the static-share service account before enabling the mirror. Existing cached images are repaired when republished. Non-root gateways keep normal filesystem ownership and permissions.
 - Store secrets in your Hermes environment, not in this repository.
 
 ## Testing
