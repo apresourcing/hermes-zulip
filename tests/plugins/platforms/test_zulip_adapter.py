@@ -1947,3 +1947,27 @@ async def test_rendered_direct_mention_preserves_upload(adapter_module, monkeypa
     event = adapter.events[0]
     assert event.content.startswith("sample.pdf\n[Attachment: sample.pdf]")
     assert Path(event.media_urls[0]).read_bytes() == b"pdf bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_peer", [False, True])
+async def test_rendered_direct_mention_preserves_external_links(adapter_module, is_peer):
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [456], "require_direct_mention": not is_peer,
+    })
+    message = _base_message(
+        content_type="text/html",
+        content=(
+            '<p><span class="user-mention" data-user-id="99">@Hermes Bot</span> '
+            'summarize <a href="https://example.com/report?a=1&amp;b=2">this <b>report</b></a> '
+            'and <a href="https://example.com/news">https://example.com/news</a></p>'
+        ),
+    )
+    if is_peer:
+        message.update(sender_id=456, sender_email="peer@example.com", sender_is_bot=True)
+
+    await adapter._handle_zulip_message_event(_message_event(message))
+
+    assert adapter.events[0].content == (
+        "summarize this report (https://example.com/report?a=1&b=2) and https://example.com/news"
+    )

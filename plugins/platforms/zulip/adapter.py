@@ -148,6 +148,31 @@ class _MentionHTMLParser(HTMLParser):
                 break
 
 
+class _RenderedTextParser(HTMLParser):
+    """Keep web destinations alongside their visible labels during normalization."""
+
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+        self.href = ""
+        self.label_start = 0
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.href = (dict(attrs).get("href") or "").strip()
+            self.label_start = len(self.parts)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.href.lower().startswith(("https://", "http://")):
+            label = "".join(self.parts[self.label_start:]).strip()
+            if label != self.href:
+                self.parts.append(f" ({self.href})" if label else self.href)
+            self.href = ""
+
+
 def _unquoted_markdown(content: str) -> str:
     """Conservatively exclude Zulip quote/code fences, blockquotes and inline code."""
     lines = []
@@ -1375,7 +1400,10 @@ class ZulipAdapter(BasePlatformAdapter):
                 return "" if self.bot_user_id in parser.user_ids else match.group(0)
 
             content = re.sub(r"<span\b[^>]*>.*?</span>", strip_span, content, flags=re.DOTALL)
-            content = unescape(re.sub(r"<[^>]+>", "", content)).strip().removeprefix(":").lstrip()
+            parser = _RenderedTextParser()
+            parser.feed(content)
+            parser.close()
+            content = "".join(parser.parts).strip().removeprefix(":").lstrip()
         while True:
             match = RAW_USER_MENTION_RE.match(content.lstrip())
             if not match or not self._matches_direct_mention(match):
