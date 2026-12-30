@@ -1784,6 +1784,21 @@ async def test_peers_cannot_execute_commands(adapter_module, message_type, sende
 
 
 @pytest.mark.asyncio
+async def test_strict_mode_keeps_html_in_raw_markdown(adapter_module):
+    adapter = _make_recording_adapter(adapter_module, extra={"require_direct_mention": True})
+    example = "```html\n<p>Hello <strong>world</strong></p>\n```"
+
+    await adapter._handle_zulip_message_event(_message_event(_stream_message(
+        content=f"@**Hermes Bot|99** review this\n{example}",
+        content_type="text/x-markdown",
+    )))
+
+    assert len(adapter.events) == 1
+    event = adapter.events[0]
+    assert event.content == f"review this\n{example}"
+
+
+@pytest.mark.asyncio
 async def test_strict_unauthorized_unmentioned_dm_is_silent(adapter_module):
     adapter = _make_recording_adapter(adapter_module, extra={"require_direct_mention": True})
 

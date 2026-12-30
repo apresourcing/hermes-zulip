@@ -1027,7 +1027,7 @@ class ZulipAdapter(BasePlatformAdapter):
             return
 
         if strict_mention:
-            content = self._strip_direct_mentions(content)
+            content = self._strip_direct_mentions(content, message.get("content_type"))
             if is_peer and content.lstrip().startswith("/"):
                 return
         elif is_stream:
@@ -1360,10 +1360,13 @@ class ZulipAdapter(BasePlatformAdapter):
                 return True
         return False
 
-    def _strip_direct_mentions(self, content: str) -> str:
+    def _strip_direct_mentions(self, content: str, content_type: str | None = None) -> str:
         # Strict-mode rendered events are normalized to text before command
         # detection, so HTML wrappers cannot conceal a peer slash command.
-        if re.search(r"</?(?:p|span|blockquote|pre|code)\b", content):
+        # Raw Markdown is left alone: its HTML is the sender's own text.
+        if content_type == "text/html" or (
+            not content_type and re.search(r"</?(?:p|span|blockquote|pre|code)\b", content)
+        ):
             def strip_span(match):
                 parser = _MentionHTMLParser()
                 parser.feed(match.group(0))
