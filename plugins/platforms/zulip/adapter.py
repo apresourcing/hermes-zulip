@@ -937,11 +937,14 @@ class ZulipAdapter(BasePlatformAdapter):
                 self.max_message_chars = max_message_length
 
         self._store_bot_identity(payload)
+        await self._refresh_bot_identity()
+        logger.info("Registered Zulip event queue")
+        return payload
+
+    async def _refresh_bot_identity(self) -> None:
         await self._load_bot_identity()
         if self.isolate_bot_sessions and self._verified_bot_identity is None:
             raise ValueError("Bot session isolation requires a verified Zulip bot user ID")
-        logger.info("Registered Zulip event queue")
-        return payload
 
     async def _load_bot_identity(self) -> None:
         """Fetch bot identity fields not included in Zulip register payloads."""
@@ -980,6 +983,10 @@ class ZulipAdapter(BasePlatformAdapter):
         if not self.queue_id:
             await self._register_event_queue()
             return
+
+        # Keep the new queue and its cursor while retrying a failed identity lookup.
+        if self.isolate_bot_sessions and self._verified_bot_identity is None:
+            await self._refresh_bot_identity()
 
         response = await self._client.get(
             f"{self.api_base}/events",

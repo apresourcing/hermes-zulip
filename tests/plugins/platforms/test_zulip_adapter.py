@@ -667,6 +667,44 @@ async def test_poll_once_reregisters_on_bad_event_queue_id(adapter_module):
 
 
 @pytest.mark.asyncio
+async def test_poll_retries_identity_before_reading_refreshed_queue(adapter_module):
+    adapter = _make_recording_adapter(adapter_module, extra={"isolate_bot_sessions": True})
+    adapter.queue_id = "expired"
+    adapter._client = FakeAsyncClient(
+        post_responses=[
+            FakeResponse({"result": "success", "queue_id": "fresh", "last_event_id": 500})
+        ],
+        get_responses=[
+            FakeResponse({"result": "success", "user_id": 99}),
+            FakeResponse({"result": "error", "code": "BAD_EVENT_QUEUE_ID"}),
+            RuntimeError("temporary outage"),
+            RuntimeError("still unavailable"),
+            FakeResponse({"result": "success", "user_id": 99}),
+            FakeResponse({"result": "success", "events": [_message_event(_base_message())]}),
+        ],
+    )
+
+    await adapter._load_bot_identity()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="verified Zulip bot user ID"):
+            await adapter._poll_once()
+        assert adapter.last_event_id == 500
+        assert not adapter.events
+
+    await adapter._poll_once()
+
+    assert [url for url, _ in adapter._client.get_calls] == [
+        f"{adapter.api_base}/users/me",
+        f"{adapter.api_base}/events",
+        *[f"{adapter.api_base}/users/me"] * 3,
+        f"{adapter.api_base}/events",
+    ]
+    assert adapter._client.get_calls[-1][1]["params"] == {"queue_id": "fresh", "last_event_id": 500}
+    assert len(adapter.events) == 1
+    assert adapter.last_event_id == 9001
+
+
+@pytest.mark.asyncio
 async def test_poll_once_reregisters_on_http_400_bad_event_queue_id(adapter_module):
     adapter = _make_adapter(adapter_module)
     adapter._client = FakeAsyncClient(
