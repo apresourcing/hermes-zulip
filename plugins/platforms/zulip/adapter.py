@@ -168,6 +168,15 @@ def _unquoted_markdown(content: str) -> str:
     return re.sub(r"(`+).*?\1", "", "\n".join(lines), flags=re.DOTALL)
 
 
+def _mention_content(content: str, content_type: str | None) -> tuple[str, bool]:
+    """Return visible mention candidates and whether they are rendered HTML."""
+    if content_type == "text/html":
+        return content, True
+    visible = _unquoted_markdown(content)
+    rendered = not content_type and bool(re.search(r"</?(?:p|span|blockquote|pre|code)\b", visible))
+    return visible, rendered
+
+
 def _zulip_platform() -> Any:
     """Return a platform object usable by the live gateway and test fakes."""
     try:
@@ -1327,11 +1336,8 @@ class ZulipAdapter(BasePlatformAdapter):
     def _has_direct_mention(self, message: dict[str, Any], content: str) -> bool:
         # Queue registration requests apply_markdown=false. Still support rendered
         # events, without trusting flags (or reply metadata) as mention evidence.
-        content_type = message.get("content_type")
-        visible = content if content_type == "text/html" else _unquoted_markdown(content)
-        if content_type == "text/html" or (
-            not content_type and re.search(r"</?(?:p|span|blockquote|pre|code)\b", visible)
-        ):
+        visible, rendered = _mention_content(content, message.get("content_type"))
+        if rendered:
             parser = _MentionHTMLParser()
             parser.feed(visible)
             return bool(self.bot_user_id and self.bot_user_id in parser.user_ids)
@@ -1342,11 +1348,8 @@ class ZulipAdapter(BasePlatformAdapter):
 
     def _has_other_user_mention(self, message: dict[str, Any], content: str) -> bool:
         """Find actual non-self user mentions anywhere, excluding quotes/code."""
-        content_type = message.get("content_type")
-        visible = content if content_type == "text/html" else _unquoted_markdown(content)
-        if content_type == "text/html" or (
-            not content_type and re.search(r"</?(?:p|span|blockquote|pre|code)\b", visible)
-        ):
+        visible, rendered = _mention_content(content, message.get("content_type"))
+        if rendered:
             parser = _MentionHTMLParser()
             parser.feed(visible)
             return any(
@@ -1363,10 +1366,8 @@ class ZulipAdapter(BasePlatformAdapter):
     def _strip_direct_mentions(self, content: str, content_type: str | None = None) -> str:
         # Strict-mode rendered events are normalized to text before command
         # detection, so HTML wrappers cannot conceal a peer slash command.
-        # Raw Markdown is left alone: its HTML is the sender's own text.
-        if content_type == "text/html" or (
-            not content_type and re.search(r"</?(?:p|span|blockquote|pre|code)\b", content)
-        ):
+        _, rendered = _mention_content(content, content_type)
+        if rendered:
             def strip_span(match):
                 parser = _MentionHTMLParser()
                 parser.feed(match.group(0))

@@ -1907,3 +1907,18 @@ def test_peer_and_strict_settings_defaults_extra_and_env(adapter_module, monkeyp
     })
     assert adapter.peer_user_ids == {"321", "654"}
     assert adapter.require_direct_mention is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["text/x-markdown", None])
+@pytest.mark.parametrize("is_peer", [False, True])
+async def test_direct_mention_preserves_fenced_html(adapter_module, content_type, is_peer):
+    adapter = _make_recording_adapter(adapter_module, extra={
+        "peer_user_ids": [456], "require_direct_mention": not is_peer,
+    })
+    body = "Review this\n```html\n<p>Hello <strong>world</strong></p>\n```"
+    message = _base_message(content=f"@**Hermes Bot|99** {body}", content_type=content_type)
+    if is_peer:
+        message.update(sender_id=456, sender_email="peer@example.com")
+    await adapter._handle_zulip_message_event(_message_event(message))
+    assert adapter.events[0].content == body
