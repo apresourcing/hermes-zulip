@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
 import importlib.util
+import os
+import stat
 import sys
 import types
 from dataclasses import dataclass, field
@@ -949,6 +951,58 @@ async def test_dm_message_and_slash_command_are_accepted(adapter_module):
 
     assert [event.content for event in adapter.events] == ["hello", "/status"]
     assert [_event_source(event)["chat_id"] for event in adapter.events] == ["dm:123", "dm:123"]
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() != 0,
+    reason="Changing public-share ownership requires POSIX root",
+)
+def test_root_published_images_inherit_share_owner_and_restricted_modes(
+    adapter_module, monkeypatch, tmp_path,
+):
+    public_dir = tmp_path / "public"
+    public_dir.mkdir()
+    os.chown(public_dir, 65534, 65534)
+    monkeypatch.setenv("ZULIP_ATTACHMENT_PUBLIC_DIR", str(public_dir))
+    monkeypatch.setenv("ZULIP_ATTACHMENT_PUBLIC_BASE_URL", "https://files.example.com")
+    adapter = _make_adapter(adapter_module)
+    source = tmp_path / "image.png"
+    for body in (b"first image", b"second image", b"first image"):
+        source.write_bytes(body)
+        name = hashlib.sha256(body).hexdigest() + ".png"
+        existing = public_dir / "_by_sha256" / name
+        if existing.exists():
+            os.chown(existing, 0, 0)
+            os.chmod(existing, 0o600)
+        url = adapter._publish_attachment_for_external_fetch(
+            source, media_type="image/png", message_id="1001", filename=source.name
+        )
+        assert url == f"https://files.example.com/_by_sha256/{name}"
+        directory = public_dir / "_by_sha256"
+        target = directory / name
+        assert target.read_bytes() == body
+        assert (directory.stat().st_uid, directory.stat().st_gid) == (65534, 65534)
+        assert (target.stat().st_uid, target.stat().st_gid) == (65534, 65534)
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o550
+        assert stat.S_IMODE(target.stat().st_mode) == 0o440
+
+
+def test_nonroot_publication_does_not_change_share_permissions(
+    adapter_module, monkeypatch, tmp_path,
+):
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    def unexpected_permission_change(*args):
+        pytest.fail("Non-root publication must not chown or chmod shared files")
+    monkeypatch.setattr(os, "chown", unexpected_permission_change, raising=False)
+    monkeypatch.setattr(os, "chmod", unexpected_permission_change)
+    monkeypatch.setenv("ZULIP_ATTACHMENT_PUBLIC_DIR", str(tmp_path / "public"))
+    monkeypatch.setenv("ZULIP_ATTACHMENT_PUBLIC_BASE_URL", "https://files.example.com")
+    adapter = _make_adapter(adapter_module)
+    source = tmp_path / "image.png"
+    source.write_bytes(b"image")
+    assert adapter._publish_attachment_for_external_fetch(
+        source, media_type="image/png", message_id="1001", filename=source.name
+    ).startswith("https://files.example.com/_by_sha256/")
 
 
 def test_publish_multiple_images_to_writable_mirror(adapter_module, monkeypatch, tmp_path):
