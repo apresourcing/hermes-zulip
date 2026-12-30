@@ -62,6 +62,57 @@ def test_isolation_fails_closed_before_bot_identity_is_verified(runtime):
         source_for(bot, 'marketer', 'group')
 
 
+def test_changed_receiver_identity_cannot_reuse_previous_verification(runtime):
+    adapter, _, _ = runtime
+    bot = adapter(100)
+    bot.bot_user_id = '101'
+    with pytest.raises(ValueError, match='verified Zulip bot user ID'):
+        source_for(bot, 'marketer', 'group')
+
+
+def test_scoped_thread_token_is_versioned_unambiguous_and_path_safe(runtime):
+    import base64
+    import re
+    adapter, _, _ = runtime
+    bot = adapter(100)
+    topic = '.. / complex:topic?🙂'
+    source = source_for(bot, 'marketer', 'group', topic)
+    assert source.thread_id.startswith('zulip-bot:v1:')
+    token = source.thread_id.removeprefix('zulip-bot:v1:')
+    assert re.fullmatch(r'[A-Za-z0-9_-]+', token)
+    decoded = json.loads(base64.urlsafe_b64decode(token + '=' * (-len(token) % 4)))
+    assert decoded == [['https', 'example.zulipchat.com', 443, ''], 100, topic]
+
+
+@pytest.mark.parametrize('field,value', [
+    ('api_key', 'changed-offline-fixture-key'),
+    ('bot_email', 'different@example.zulipchat.com'),
+    ('site_url', 'https://other.zulipchat.com'),
+])
+def test_changed_connection_context_requires_reverification(runtime, field, value):
+    adapter, _, _ = runtime
+    bot = adapter(100)
+    setattr(bot, field, value)
+    with pytest.raises(ValueError, match='verified Zulip bot user ID'):
+        source_for(bot, 'marketer', 'dm')
+
+
+def test_identity_refresh_failure_does_not_reuse_stale_verified_identity(runtime):
+    adapter, _, _ = runtime
+    bot = adapter(100)
+    # No HTTP client is available during this failed reconnect fixture.
+    asyncio.run(bot._load_bot_identity())
+    assert bot.bot_user_id == '100'
+    with pytest.raises(ValueError, match='verified Zulip bot user ID'):
+        source_for(bot, 'marketer', 'group')
+
+
+def test_string_false_does_not_enable_isolation(runtime):
+    adapter, _, _ = runtime
+    source = source_for(adapter(99, isolate='false'), 'default', 'group')
+    assert source.thread_id == 'Shared topic'
+
+
 def test_disabled_isolation_retains_legacy_thread_identity(runtime):
     adapter, _, _ = runtime
     source = source_for(adapter(99, isolate=False), 'default', 'group')

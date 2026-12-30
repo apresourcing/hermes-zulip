@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import importlib.util
@@ -574,6 +575,7 @@ class ZulipAdapter(BasePlatformAdapter):
         self.isolate_bot_sessions = _parse_bool(
             _read_setting(config, "ZULIP_ISOLATE_BOT_SESSIONS", "isolate_bot_sessions")
         )
+        self._verified_bot_identity = None
         self.home_email, self.home_user_id = _read_legacy_home_target(config)
         self.home_channel = _read_home_channel(config)
         self._max_message_chars_configured = (
@@ -936,11 +938,14 @@ class ZulipAdapter(BasePlatformAdapter):
 
         self._store_bot_identity(payload)
         await self._load_bot_identity()
+        if self.isolate_bot_sessions and self._verified_bot_identity is None:
+            raise ValueError("Bot session isolation requires a verified Zulip bot user ID")
         logger.info("Registered Zulip event queue")
         return payload
 
     async def _load_bot_identity(self) -> None:
         """Fetch bot identity fields not included in Zulip register payloads."""
+        self._verified_bot_identity = None
         if self._client is None:
             return
         try:
@@ -954,6 +959,9 @@ class ZulipAdapter(BasePlatformAdapter):
             logger.info("Unable to fetch Zulip bot identity: %s", payload.get("msg") or payload.get("code"))
             return
         self._store_bot_identity(payload)
+        user_id = _parse_positive_int(payload.get("user_id"))
+        if user_id is not None:
+            self._verified_bot_identity = (self.site_url, self.bot_email, self.api_key, str(user_id))
 
     async def _poll_loop(self) -> None:
         """Long-poll Zulip events until disconnected."""
@@ -1701,9 +1709,13 @@ class ZulipAdapter(BasePlatformAdapter):
         if not self.isolate_bot_sessions:
             return topic
         bot_id = _parse_positive_int(self.bot_user_id)
-        if bot_id is None:
+        if bot_id is None or self._verified_bot_identity != (self.site_url, self.bot_email, self.api_key, str(bot_id)):
             raise ValueError("Bot session isolation requires a verified Zulip bot user ID")
-        return f"zulip-bot:{quote(self.site_url, safe='')}:{bot_id}:{quote(topic or '', safe='')}"
+        parsed = urlparse(self.site_url)
+        realm = [parsed.scheme.lower(), parsed.hostname, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), parsed.path.rstrip("/")]
+        identity = json.dumps([realm, bot_id, topic or ""], ensure_ascii=False, separators=(",", ":"))
+        token = base64.urlsafe_b64encode(identity.encode("utf-8")).decode("ascii").rstrip("=")
+        return f"zulip-bot:v1:{token}"
 
     def _build_source_payload(
         self,

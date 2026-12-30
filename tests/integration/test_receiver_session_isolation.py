@@ -4,6 +4,7 @@ HERMES_CORE_SOURCE=/path/to/hermes-agent python -m pytest -q tests/integration
 No network requests or live Hermes state are used.
 """
 import importlib.util
+import asyncio
 import os
 from pathlib import Path
 import sys
@@ -44,7 +45,17 @@ def runtime(tmp_path, monkeypatch):
             'api_key': 'offline-fixture-not-a-real-key',
             'isolate_bot_sessions': isolate,
         }))
-        instance.bot_user_id = str(bot_id)
+        class OfflineIdentityClient:
+            async def get(self, url):
+                class Response:
+                    def raise_for_status(self):
+                        pass
+                    def json(self):
+                        return {'result': 'success', 'user_id': bot_id}
+                return Response()
+        instance._client = OfflineIdentityClient()
+        asyncio.run(instance._load_bot_identity())
+        instance._client = None
         return instance
 
     yield adapter, store, db
@@ -52,11 +63,11 @@ def runtime(tmp_path, monkeypatch):
     sys.path.remove(CORE)
 
 
-def source_for(adapter, profile, kind):
+def source_for(adapter, profile, kind, topic='Shared topic'):
     message = {
         'id': 123, 'type': 'stream' if kind == 'group' else 'private',
         'sender_id': 7, 'sender_email': 'human@example.com', 'sender_full_name': 'Human',
-        'stream_id': 42, 'display_recipient': 'Team', 'subject': 'Shared topic',
+        'stream_id': 42, 'display_recipient': 'Team', 'subject': topic,
     }
     event = adapter._build_message_event(message, 'hello', is_dm=kind == 'dm')
     event.source.profile = profile
