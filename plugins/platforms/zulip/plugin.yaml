@@ -18,6 +18,10 @@ requires_env:
     prompt: "Zulip API key"
     password: true
 optional_env:
+  - name: ZULIP_ISOLATE_BOT_SESSIONS
+    description: "Opt-in receiver-bot-scoped internal session identity; prevents shared-peer transcript recovery across bots without changing visible Zulip destinations"
+    prompt: "Isolate sessions by receiving Zulip bot"
+    password: false
   - name: ZULIP_ALLOWED_EMAILS
     description: "Comma-separated Zulip sender emails allowed to use Hermes"
     prompt: "Allowed Zulip emails"
